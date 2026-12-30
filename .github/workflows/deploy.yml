@@ -2,71 +2,79 @@ name: Deploy production
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: pkaylabs-production
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
-  deploy:
-    name: Build and deploy
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 10
     steps:
-      - name: Check out main
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - name: Package static files
+        run: tar --exclude=./server -C dist -cf site.tar .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-${{ github.sha }}
+          path: site.tar
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build production site
-        run: npm run build
-
-      - name: Configure SSH
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: pkay-production
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-${{ github.sha }}
+      - name: Check that main still points to this commit
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.DROPLET_SSH_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.DROPLET_KNOWN_HOSTS }}
-        run: |
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
-          chmod 600 "$HOME/.ssh/id_ed25519"
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/known_hosts"
-
-      - name: Package release
-        run: tar -C dist -czf "$RUNNER_TEMP/pkaylabs-${GITHUB_SHA}.tar.gz" .
-
-      - name: Upload release
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - name: Publish to the PKay-only account
         env:
-          DEPLOY_HOST: ${{ secrets.DROPLET_HOST }}
-          DEPLOY_USER: ${{ secrets.DROPLET_USER }}
+          PUBLISH_KEY: ${{ secrets.PKAY_PUBLISH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PKAY_KNOWN_HOSTS }}
         run: |
-          scp \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            "$RUNNER_TEMP/pkaylabs-${GITHUB_SHA}.tar.gz" \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/pkaylabs-${GITHUB_SHA}.tar.gz"
-
-      - name: Activate release
-        env:
-          DEPLOY_HOST: ${{ secrets.DROPLET_HOST }}
-          DEPLOY_USER: ${{ secrets.DROPLET_USER }}
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/hosts"; rmdir "$dir"' EXIT
+          printf '%s\n' "$PUBLISH_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/hosts"
+          unset PUBLISH_KEY KNOWN_HOSTS
+          ssh -F /dev/null -T -i "$dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+            -o UserKnownHostsFile="$dir/hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o HostKeyAlgorithms=ssh-ed25519 \
+            pkay-publish@167.71.23.238 "publish $GITHUB_SHA" < site.tar
+      - name: Verify HTTPS on the target
         run: |
-          ssh \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "sudo /opt/pkaylabs/bin/deploy-release '${GITHUB_SHA}'"
+          set -euo pipefail
+          curl --resolve www.pkaylabs.com:443:167.71.23.238 --fail --silent --show-error \
+            --max-time 15 https://www.pkaylabs.com/ -o live.html
+          tar -xOf site.tar ./index.html | cmp - live.html
+          redirect=$(curl --resolve pkaylabs.com:443:167.71.23.238 --fail --silent --show-error \
+            --max-time 15 https://pkaylabs.com/ -o /dev/null -w '%{redirect_url}')
+          test "$redirect" = 'https://www.pkaylabs.com/'
